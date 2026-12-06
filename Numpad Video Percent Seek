@@ -1,0 +1,112 @@
+
+// ==UserScript==
+// @name         Numpad Video Percent Seek
+// @namespace    numpad-percent-seek
+// @version      1.0
+// @description  숫자 키패드 0~9로 영상 0~90% 이동
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    function findVideos(root = document) {
+        const videos = Array.from(
+            root.querySelectorAll('video')
+        );
+
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) {
+                videos.push(...findVideos(el.shadowRoot));
+            }
+        }
+        return videos;
+    }
+
+    function visibleArea(video) {
+        const r = video.getBoundingClientRect();
+
+        const width = Math.max(0,
+            Math.min(r.right, innerWidth) -
+            Math.max(r.left, 0)
+        );
+
+        const height = Math.max(0,
+            Math.min(r.bottom, innerHeight) -
+            Math.max(r.top, 0)
+        );
+
+        return width * height;
+    }
+
+    function getMainVideo() {
+        const videos = findVideos().filter(v =>
+            v.isConnected &&
+            visibleArea(v) > 0 &&
+            Number.isFinite(v.duration) &&
+            v.duration > 0
+        );
+
+        const fullscreen = document.fullscreenElement;
+
+        if (fullscreen) {
+            const full = videos.filter(v =>
+                fullscreen === v ||
+                fullscreen.contains(v)
+            );
+
+            if (full.length) {
+                full.sort((a, b) =>
+                    visibleArea(b) - visibleArea(a)
+                );
+                return full[0];
+            }
+        }
+
+        videos.sort((a, b) => {
+            const score = v =>
+                visibleArea(v) *
+                (!v.paused && !v.ended ? 1.5 : 1);
+
+            return score(b) - score(a);
+        });
+
+        return videos[0] || null;
+    }
+
+    window.addEventListener('keydown', function (e) {
+        const match = /^Numpad([0-9])$/.exec(e.code);
+
+        if (!match) return;
+        if (e.key !== match[1]) return;
+
+        if (e.ctrlKey || e.altKey || e.metaKey ||
+            e.isComposing) return;
+
+        const editing = e.composedPath().some(el =>
+            el instanceof HTMLElement &&
+            (el.matches('input, textarea, select') ||
+             el.isContentEditable)
+        );
+
+        if (editing) return;
+
+        const video = getMainVideo();
+        if (!video) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+
+        const percent = Number(match[1]) / 10;
+
+        try {
+            video.currentTime = video.duration * percent;
+        } catch (error) {
+            console.warn('구간 이동 실패:', error);
+        }
+    }, true);
+
+})();
