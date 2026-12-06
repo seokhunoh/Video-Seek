@@ -1,0 +1,626 @@
+// ==UserScript==
+// @name         Video Seek - 2 Seconds
+// @namespace    video-seek-2sec
+// @version      3.0
+// @description  방향키로 현재 메인 동영상을 2초씩 앞뒤 이동
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const SEEK_SECONDS = 2;
+
+    let mouseX = -9999;
+    let mouseY = -9999;
+
+
+    // ==================================================
+    // 마우스 위치 기억
+    // ==================================================
+
+    document.addEventListener(
+        'mousemove',
+        function (e) {
+            mouseX = e.clientX;
+            mouseY = e.clientY;
+        },
+        true
+    );
+
+
+    // ==================================================
+    // 입력창에서는 작동하지 않음
+    // ==================================================
+
+    function isEditable(target) {
+        if (!target) return false;
+
+        return (
+            target instanceof HTMLInputElement ||
+            target instanceof HTMLTextAreaElement ||
+            target instanceof HTMLSelectElement ||
+            target.isContentEditable
+        );
+    }
+
+
+    // ==================================================
+    // Shadow DOM 내부 video 찾기
+    // 일반 video가 없을 때만 사용
+    // ==================================================
+
+    function findShadowVideos(root, result) {
+
+        let elements;
+
+        try {
+            elements = root.querySelectorAll('*');
+        } catch (_) {
+            return;
+        }
+
+        for (const el of elements) {
+
+            if (!el.shadowRoot) continue;
+
+            try {
+
+                el.shadowRoot
+                    .querySelectorAll('video')
+                    .forEach(v => result.push(v));
+
+                findShadowVideos(
+                    el.shadowRoot,
+                    result
+                );
+
+            } catch (_) {
+            }
+        }
+    }
+
+
+    // ==================================================
+    // 현재 존재하는 video만 가져오기
+    // ==================================================
+
+    function getVideos() {
+
+        let videos = Array.from(
+            document.querySelectorAll('video')
+        );
+
+        // 일반 DOM에 video가 없다면
+        // Shadow DOM까지 탐색
+        if (!videos.length) {
+
+            const shadowVideos = [];
+
+            findShadowVideos(
+                document,
+                shadowVideos
+            );
+
+            videos = shadowVideos;
+        }
+
+        // 이미 사라진 영상 요소 제거
+        return videos.filter(video =>
+            video &&
+            video.isConnected
+        );
+    }
+
+
+    // ==================================================
+    // 화면에 보이는 면적
+    // ==================================================
+
+    function visibleArea(video) {
+
+        try {
+
+            const r =
+                video.getBoundingClientRect();
+
+            if (
+                r.width <= 0 ||
+                r.height <= 0
+            ) {
+                return 0;
+            }
+
+            const left =
+                Math.max(
+                    0,
+                    r.left
+                );
+
+            const right =
+                Math.min(
+                    window.innerWidth,
+                    r.right
+                );
+
+            const top =
+                Math.max(
+                    0,
+                    r.top
+                );
+
+            const bottom =
+                Math.min(
+                    window.innerHeight,
+                    r.bottom
+                );
+
+            const width =
+                Math.max(
+                    0,
+                    right - left
+                );
+
+            const height =
+                Math.max(
+                    0,
+                    bottom - top
+                );
+
+            return width * height;
+
+        } catch (_) {
+
+            return 0;
+        }
+    }
+
+
+    // ==================================================
+    // 마우스가 영상 위에 있는지
+    // ==================================================
+
+    function mouseInside(video) {
+
+        try {
+
+            const r =
+                video.getBoundingClientRect();
+
+            return (
+                mouseX >= r.left &&
+                mouseX <= r.right &&
+                mouseY >= r.top &&
+                mouseY <= r.bottom
+            );
+
+        } catch (_) {
+
+            return false;
+        }
+    }
+
+
+    // ==================================================
+    // 현재 조작해야 할 영상 선택
+    // ==================================================
+
+    function getMainVideo() {
+
+        const videos =
+            getVideos();
+
+        if (!videos.length) {
+            return null;
+        }
+
+
+        // ------------------------------------------
+        // 1. Picture-in-Picture
+        // ------------------------------------------
+
+        try {
+
+            const pip =
+                document.pictureInPictureElement;
+
+            if (
+                pip &&
+                pip.tagName === 'VIDEO'
+            ) {
+                return pip;
+            }
+
+        } catch (_) {
+        }
+
+
+        // ------------------------------------------
+        // 2. 전체화면 영상
+        // ------------------------------------------
+
+        try {
+
+            const fullscreen =
+                document.fullscreenElement;
+
+            if (fullscreen) {
+
+                const fullVideos =
+                    videos.filter(video => {
+
+                        try {
+
+                            return (
+                                fullscreen === video ||
+                                fullscreen.contains(video)
+                            );
+
+                        } catch (_) {
+
+                            return false;
+                        }
+                    });
+
+
+                if (fullVideos.length) {
+
+                    return fullVideos.sort(
+                        (a, b) =>
+                            visibleArea(b) -
+                            visibleArea(a)
+                    )[0];
+                }
+            }
+
+        } catch (_) {
+        }
+
+
+        // ------------------------------------------
+        // 3. 마우스가 현재 올라가 있는 영상
+        // ------------------------------------------
+
+        const mouseVideos =
+            videos
+                .filter(video =>
+                    mouseInside(video) &&
+                    visibleArea(video) > 0
+                )
+                .sort(
+                    (a, b) =>
+                        visibleArea(b) -
+                        visibleArea(a)
+                );
+
+
+        if (mouseVideos.length) {
+            return mouseVideos[0];
+        }
+
+
+        // ------------------------------------------
+        // 4. 화면에 보이는 영상 중 점수 계산
+        //
+        // 큰 영상 우선.
+        // 재생 중이면 약간 가산점.
+        //
+        // 작은 자동재생 미리보기가
+        // 메인 영상을 빼앗지 않도록
+        // 재생 중 가산점을 과하게 주지 않음.
+        // ------------------------------------------
+
+        const visible =
+            videos.filter(
+                video =>
+                    visibleArea(video) > 0
+            );
+
+
+        if (visible.length) {
+
+            visible.sort(
+                (a, b) => {
+
+                    const areaA =
+                        visibleArea(a);
+
+                    const areaB =
+                        visibleArea(b);
+
+
+                    const scoreA =
+                        areaA *
+                        (
+                            !a.paused &&
+                            !a.ended
+                                ? 1.5
+                                : 1
+                        );
+
+
+                    const scoreB =
+                        areaB *
+                        (
+                            !b.paused &&
+                            !b.ended
+                                ? 1.5
+                                : 1
+                        );
+
+
+                    return scoreB - scoreA;
+                }
+            );
+
+
+            return visible[0];
+        }
+
+
+        // ------------------------------------------
+        // 5. 마지막 보험
+        // ------------------------------------------
+
+        return videos[0];
+    }
+
+
+    // ==================================================
+    // 실제 2초 이동
+    // ==================================================
+
+    function seek(video, amount) {
+
+        if (!video) return;
+
+        let current;
+
+        try {
+
+            current =
+                video.currentTime;
+
+        } catch (_) {
+
+            return;
+        }
+
+
+        if (
+            !Number.isFinite(current)
+        ) {
+            return;
+        }
+
+
+        let target =
+            current + amount;
+
+
+        // ------------------------------------------
+        // 일반 VOD
+        // ------------------------------------------
+
+        if (
+            Number.isFinite(
+                video.duration
+            )
+        ) {
+
+            target =
+                Math.max(
+                    0,
+                    Math.min(
+                        video.duration,
+                        target
+                    )
+                );
+        }
+
+
+        // ------------------------------------------
+        // HLS / DASH / 라이브 스트림
+        // seekable 구간 대응
+        // ------------------------------------------
+
+        try {
+
+            const ranges =
+                video.seekable;
+
+            if (
+                ranges &&
+                ranges.length > 0
+            ) {
+
+                const first =
+                    ranges.start(0);
+
+                const last =
+                    ranges.end(
+                        ranges.length - 1
+                    );
+
+
+                if (target < first) {
+                    target = first;
+                }
+
+                if (target > last) {
+                    target = last;
+                }
+
+
+                // seekable 사이에 빈 구간이 있는 경우
+                let insideRange =
+                    false;
+
+                for (
+                    let i = 0;
+                    i < ranges.length;
+                    i++
+                ) {
+
+                    const start =
+                        ranges.start(i);
+
+                    const end =
+                        ranges.end(i);
+
+
+                    if (
+                        target >= start &&
+                        target <= end
+                    ) {
+
+                        insideRange =
+                            true;
+
+                        break;
+                    }
+                }
+
+
+                if (!insideRange) {
+
+                    // 앞으로 이동 중이면 다음 구간 시작
+                    if (amount > 0) {
+
+                        for (
+                            let i = 0;
+                            i < ranges.length;
+                            i++
+                        ) {
+
+                            if (
+                                ranges.start(i) >
+                                target
+                            ) {
+
+                                target =
+                                    ranges.start(i);
+
+                                break;
+                            }
+                        }
+
+                    }
+
+                    // 뒤로 이동 중이면 이전 구간 끝
+                    else {
+
+                        for (
+                            let i =
+                                ranges.length - 1;
+                            i >= 0;
+                            i--
+                        ) {
+
+                            if (
+                                ranges.end(i) <
+                                target
+                            ) {
+
+                                target =
+                                    ranges.end(i);
+
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+        } catch (_) {
+        }
+
+
+        try {
+
+            video.currentTime =
+                target;
+
+        } catch (_) {
+        }
+    }
+
+
+    // ==================================================
+    // 방향키
+    // ==================================================
+
+    function handleKeydown(e) {
+
+        if (
+            e.isComposing ||
+            isEditable(e.target)
+        ) {
+            return;
+        }
+
+
+        // 다른 단축키 조합은 건드리지 않음
+        if (
+            e.ctrlKey ||
+            e.altKey ||
+            e.metaKey
+        ) {
+            return;
+        }
+
+
+        if (
+            e.key !== 'ArrowLeft' &&
+            e.key !== 'ArrowRight'
+        ) {
+            return;
+        }
+
+
+        const video =
+            getMainVideo();
+
+
+        if (!video) {
+            return;
+        }
+
+
+        // 사이트 자체 5초/10초 이동 방지
+        e.preventDefault();
+
+        e.stopPropagation();
+
+        e.stopImmediatePropagation();
+
+
+        if (
+            e.key === 'ArrowRight'
+        ) {
+
+            seek(
+                video,
+                SEEK_SECONDS
+            );
+
+        } else {
+
+            seek(
+                video,
+                -SEEK_SECONDS
+            );
+        }
+    }
+
+
+    // 사이트보다 먼저 방향키를 받음
+    window.addEventListener(
+        'keydown',
+        handleKeydown,
+        true
+    );
+
+})();
