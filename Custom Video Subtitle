@@ -1,0 +1,396 @@
+// ==UserScript==
+// @name         Custom Video Subtitle
+// @namespace    custom-video-subtitle
+// @version      2.0
+// @description  SMI/SAMI/SRT/VTT 자막 지원, 한글 인코딩 자동 판별, 플레이어 내부 CC 메뉴
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+    'use strict';
+
+    // 건너뛰기는 별도 스크립트가 담당합니다.
+    const INITIAL = { sync: 0, fontSize: 32, bottom: 10, color: '#ffffff' };
+    let settings = { ...INITIAL };
+    let cues = [];
+    let mouseX = -10000;
+    let mouseY = -10000;
+    let lastMouseMove = 0;
+    let overlay;
+    let ccButton;
+    let panel;
+    let panelOpen = false;
+    let syncLabel;
+    let sizeLabel;
+    let positionLabel;
+    let colorInput;
+    let statusLabel;
+    let lastRenderedText = null;
+
+    const HIDE_AFTER_MS = 2000;
+
+    function bounds(video) {
+        return video.getBoundingClientRect();
+    }
+
+    function visibleArea(video) {
+        const r = bounds(video);
+        const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+        const h = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+        return w * h;
+    }
+
+    function mainVideo() {
+        const videos = [...document.querySelectorAll('video')]
+            .filter(v => {
+                const r = bounds(v);
+                return v.isConnected && r.width >= 400 && r.height >= 220 && visibleArea(v) > 0;
+            });
+        if (!videos.length) return null;
+
+        const full = document.fullscreenElement;
+        const inFullscreen = videos.filter(v => full && (full === v || full.contains(v)));
+        const group = inFullscreen.length ? inFullscreen : videos;
+        group.sort((a, b) => visibleArea(b) - visibleArea(a));
+        return group[0];
+    }
+
+    function isOverVideo(video) {
+        if (!video) return false;
+        const r = bounds(video);
+        return mouseX >= r.left && mouseX <= r.right && mouseY >= r.top && mouseY <= r.bottom;
+    }
+
+    function textFromNode(node) {
+        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+        if (/^(SCRIPT|STYLE|HEAD|TITLE|META|LINK)$/i.test(node.tagName)) return '';
+        if (node.tagName === 'BR') return '\n';
+        let result = '';
+        for (const child of node.childNodes) result += textFromNode(child);
+        if (/^(DIV|LI)$/i.test(node.tagName)) result += '\n';
+        return result;
+    }
+
+    function plainText(markup, sami = false) {
+        // DOMParser로 엔티티(&nbsp; 등)를 해석하되, 화면에는 textContent로만 출력합니다.
+        const doc = new DOMParser().parseFromString('<html><body>' + markup + '</body></html>', 'text/html');
+        let nodes = [doc.body];
+        if (sami) {
+            const paragraphs = [...doc.body.querySelectorAll('p')];
+            if (paragraphs.length) {
+                const korean = paragraphs.filter(p => /kr|ko/i.test(p.getAttribute('class') || ''));
+                nodes = korean.length ? korean : paragraphs;
+            }
+        }
+        return nodes.map(textFromNode).join('\n')
+            .replace(/\u00a0/g, ' ')
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n[ \t]+/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+    }
+
+    function parseTime(value) {
+        const pieces = value.trim().replace(',', '.').split(':').map(Number);
+        if (pieces.some(n => !Number.isFinite(n))) return NaN;
+        if (pieces.length === 3) return pieces[0] * 3600 + pieces[1] * 60 + pieces[2];
+        if (pieces.length === 2) return pieces[0] * 60 + pieces[1];
+        return NaN;
+    }
+
+    function parseSrtVtt(text) {
+        const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+        const chunks = normalized.split(/\n[ \t]*\n/);
+        const result = [];
+        const stamp = '(?:\\d{1,3}:)?\\d{2}:\\d{2}[.,]\\d{1,3}';
+        const timing = new RegExp('(' + stamp + ')\\s*-->\\s*(' + stamp + ')');
+        for (const chunk of chunks) {
+            const lines = chunk.split('\n');
+            const index = lines.findIndex(line => timing.test(line));
+            if (index < 0) continue;
+            const m = lines[index].match(timing);
+            const start = parseTime(m[1]);
+            const end = parseTime(m[2]);
+            const content = plainText(lines.slice(index + 1).join('\n').replace(/\n/g, '<br>'));
+            if (Number.isFinite(start) && Number.isFinite(end) && end > start && content) {
+                result.push({ start, end, text: content });
+            }
+        }
+        return result.sort((a, b) => a.start - b.start);
+    }
+
+    function parseSmi(text) {
+        const result = [];
+        // SAMI에서는 </SYNC>가 생략되기도 하므로, 다음 <SYNC>까지를 한 자막으로 취급합니다.
+        const tagPattern = /<sync\b([^>]*)>/gi;
+        const matches = [...text.matchAll(tagPattern)];
+        for (let i = 0; i < matches.length; i++) {
+            const match = matches[i];
+            const attrs = match[1];
+            const startAttr = attrs.match(/\bstart\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i);
+            if (!startAttr) continue;
+            const start = Number(startAttr[1] || startAttr[2] || startAttr[3]) / 1000;
+            if (!Number.isFinite(start)) continue;
+            const nextStart = i + 1 < matches.length ? matches[i + 1].index : text.length;
+            const segment = text.slice(match.index + match[0].length, nextStart);
+            const content = plainText(segment, true);
+            result.push({ start, end: Infinity, text: content });
+        }
+        // 빈 SYNC도 반드시 포함해야 이전 자막이 그 시점에 사라집니다.
+        result.sort((a, b) => a.start - b.start);
+        for (let i = 0; i < result.length; i++) {
+            result[i].end = (result[i + 1] ? result[i + 1].start : result[i].start + 5);
+        }
+        return result;
+    }
+
+    async function decodeFile(file) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+            return { text: new TextDecoder('utf-16le').decode(bytes), encoding: 'UTF-16 LE' };
+        }
+        if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+            return { text: new TextDecoder('utf-16be').decode(bytes), encoding: 'UTF-16 BE' };
+        }
+        try {
+            return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'UTF-8' };
+        } catch {
+            // 한국어 SMI는 CP949 / EUC-KR로 저장된 경우가 많습니다.
+            return { text: new TextDecoder('euc-kr').decode(bytes), encoding: 'CP949/EUC-KR' };
+        }
+    }
+
+    async function loadSubtitle(file) {
+        if (!file) return;
+        try {
+            const { text, encoding } = await decodeFile(file);
+            const smi = /\.(smi|sami)$/i.test(file.name) || /<sync\b[^>]*\bstart\s*=/i.test(text);
+            const parsed = smi ? parseSmi(text) : parseSrtVtt(text);
+            if (!parsed.length) {
+                statusLabel.textContent = '자막을 읽지 못했습니다. 파일 형식을 확인해 주세요.';
+                return;
+            }
+            cues = parsed;
+            statusLabel.textContent = `${file.name} · ${encoding} · ${parsed.filter(c => c.text).length}개`;
+            panelOpen = false;
+            lastMouseMove = performance.now();
+            lastRenderedText = null;
+        } catch (error) {
+            statusLabel.textContent = '파일 읽기 오류: ' + (error?.message || '알 수 없는 오류');
+        }
+    }
+
+    function el(tag, parent, styles = {}, text = '') {
+        const item = document.createElement(tag);
+        Object.assign(item.style, styles);
+        if (text) item.textContent = text;
+        if (parent) parent.appendChild(item);
+        return item;
+    }
+
+    function button(label, onClick) {
+        const b = el('button', null, {
+            padding: '5px 10px', border: '1px solid #666', borderRadius: '5px',
+            background: '#343434', color: '#fff', cursor: 'pointer', fontSize: '12px'
+        }, label);
+        b.type = 'button';
+        b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onClick(); });
+        return b;
+    }
+
+    function row(label, initialValue, minusLabel, minus, plusLabel, plus) {
+        const container = el('div', panel, { marginTop: '10px' });
+        const heading = el('div', container, { marginBottom: '5px' }, label + ': ');
+        const value = el('strong', heading, {}, initialValue);
+        const less = button(minusLabel, minus);
+        less.style.marginRight = '6px';
+        container.append(less, button(plusLabel, plus));
+        return value;
+    }
+
+    function refresh() {
+        syncLabel.textContent = (settings.sync >= 0 ? '+' : '') + settings.sync.toFixed(1) + '초';
+        sizeLabel.textContent = settings.fontSize + 'px';
+        positionLabel.textContent = settings.bottom + '%';
+        colorInput.value = settings.color;
+    }
+
+    function init() {
+        overlay = el('div', document.documentElement, {
+            position: 'fixed', zIndex: '2147483640', pointerEvents: 'none',
+            display: 'none', textAlign: 'center', whiteSpace: 'pre-line',
+            fontFamily: 'Arial, "Noto Sans KR", sans-serif', fontWeight: '600',
+            lineHeight: '1.35', wordBreak: 'keep-all',
+            textShadow: '0 2px 3px #000, 2px 0 3px #000, -2px 0 3px #000, 0 -2px 3px #000'
+        });
+
+        ccButton = button('CC', () => {
+            panelOpen = !panelOpen;
+            lastMouseMove = performance.now();
+        });
+        ccButton.title = '사용자 자막 설정';
+        Object.assign(ccButton.style, {
+            position: 'fixed', display: 'none', zIndex: '2147483647',
+            width: '38px', height: '30px', padding: '0', fontSize: '13px',
+            fontWeight: 'bold', background: 'rgba(0,0,0,.75)',
+            border: '1px solid rgba(255,255,255,.5)'
+        });
+        document.documentElement.appendChild(ccButton);
+
+        panel = el('div', document.documentElement, {
+            position: 'fixed', display: 'none', zIndex: '2147483646',
+            width: '225px', padding: '12px', boxSizing: 'border-box',
+            background: 'rgba(15,15,15,.96)', border: '1px solid #777',
+            borderRadius: '8px', color: '#fff', font: '12px Arial, sans-serif',
+            boxShadow: '0 3px 15px #0008', overflowY: 'auto'
+        });
+
+        const header = el('div', panel, {
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px'
+        });
+        el('strong', header, {}, '자막 설정');
+        header.appendChild(button('×', () => { panelOpen = false; lastMouseMove = performance.now(); }));
+
+        // 사용자가 SMI를 주로 열므로 기본 필터를 SMI 전용으로 설정합니다.
+        const typeSelector = el('select', panel, {
+            width: '100%', marginBottom: '7px', padding: '5px',
+            color: '#fff', background: '#303030', border: '1px solid #666'
+        });
+        for (const [value, label] of [
+            ['smi', 'SMI 파일 (*.smi, *.sami)'],
+            ['other', 'SRT / VTT 파일'],
+            ['all', '모든 지원 자막 파일']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            typeSelector.appendChild(option);
+        }
+
+        const fileInput = el('input', panel, { display: 'none' });
+        fileInput.type = 'file';
+        function updateFilter() {
+            fileInput.accept = typeSelector.value === 'smi' ? '.smi,.sami' :
+                typeSelector.value === 'other' ? '.srt,.vtt' : '.smi,.sami,.srt,.vtt';
+        }
+        typeSelector.addEventListener('change', updateFilter);
+        updateFilter();
+        fileInput.addEventListener('change', () => {
+            const selected = fileInput.files?.[0];
+            fileInput.value = '';
+            if (selected) void loadSubtitle(selected);
+        });
+        const loadButton = button('자막 파일 불러오기', () => fileInput.click());
+        loadButton.style.width = '100%';
+        panel.appendChild(loadButton);
+
+        statusLabel = el('div', panel, {
+            marginTop: '6px', fontSize: '11px', color: '#d0d0d0',
+            overflowWrap: 'anywhere'
+        }, 'SMI 파일을 선택하세요.');
+
+        syncLabel = row('싱크', '+0.0초', '−0.1초', () => {
+            settings.sync = Math.round((settings.sync - .1) * 10) / 10; refresh();
+        }, '+0.1초', () => {
+            settings.sync = Math.round((settings.sync + .1) * 10) / 10; refresh();
+        });
+        sizeLabel = row('글자 크기', '32px', '−', () => {
+            settings.fontSize = Math.max(12, settings.fontSize - 2); refresh();
+        }, '+', () => {
+            settings.fontSize = Math.min(100, settings.fontSize + 2); refresh();
+        });
+        positionLabel = row('자막 높이', '10%', '↓', () => {
+            settings.bottom = Math.max(0, settings.bottom - 2); refresh();
+        }, '↑', () => {
+            settings.bottom = Math.min(90, settings.bottom + 2); refresh();
+        });
+
+        const colorRow = el('div', panel, { marginTop: '10px' }, '글자 색상: ');
+        colorInput = el('input', colorRow, { verticalAlign: 'middle' });
+        colorInput.type = 'color';
+        colorInput.addEventListener('input', () => { settings.color = colorInput.value; });
+
+        const reset = button('설정 초기화', () => { settings = { ...INITIAL }; refresh(); });
+        Object.assign(reset.style, { marginTop: '12px', width: '100%' });
+        panel.appendChild(reset);
+        refresh();
+
+        document.addEventListener('mousemove', e => {
+            mouseX = e.clientX;
+            mouseY = e.clientY;
+            if (isOverVideo(mainVideo())) lastMouseMove = performance.now();
+        }, true);
+
+        window.addEventListener('keydown', e => {
+            const t = e.target;
+            if (!cues.length || !mainVideo() || e.ctrlKey || e.altKey || e.metaKey ||
+                e.isComposing || t?.isContentEditable ||
+                ['INPUT', 'TEXTAREA', 'SELECT'].includes(t?.tagName)) return;
+            if (e.key === '[' || e.key === ']') {
+                settings.sync = Math.round((settings.sync + (e.key === '[' ? -.1 : .1)) * 10) / 10;
+                refresh();
+            }
+        }, true);
+
+        document.addEventListener('fullscreenchange', () => {
+            const parent = document.fullscreenElement || document.documentElement;
+            parent.append(overlay, ccButton, panel);
+            panelOpen = false;
+            lastMouseMove = 0;
+        });
+
+        // 0.1초 단위 자막에 필요한 반응성을 유지하면서 과도한 DOM 탐색을 피합니다.
+        setInterval(update, 70);
+        update();
+    }
+
+    function update() {
+        if (!overlay || !panel || !ccButton) return;
+        const video = mainVideo();
+        if (!video) {
+            overlay.style.display = ccButton.style.display = panel.style.display = 'none';
+            panelOpen = false;
+            return;
+        }
+
+        const r = bounds(video);
+        const current = video.currentTime + settings.sync;
+        const lines = cues.filter(c => current >= c.start && current < c.end && c.text).map(c => c.text);
+        const caption = lines.join('\n');
+        if (caption !== lastRenderedText) {
+            overlay.textContent = caption;
+            lastRenderedText = caption;
+        }
+        overlay.style.display = caption ? 'block' : 'none';
+        if (caption) {
+            overlay.style.left = r.left + 'px';
+            overlay.style.width = r.width + 'px';
+            overlay.style.bottom = (innerHeight - r.bottom + r.height * settings.bottom / 100) + 'px';
+            overlay.style.fontSize = settings.fontSize + 'px';
+            overlay.style.color = settings.color;
+        }
+
+        const ccShown = panelOpen || (isOverVideo(video) && performance.now() - lastMouseMove < HIDE_AFTER_MS);
+        ccButton.style.display = ccShown ? 'block' : 'none';
+        if (ccShown) {
+            ccButton.style.left = (r.right - 48) + 'px';
+            ccButton.style.top = (r.top + 10) + 'px';
+        }
+
+        panel.style.display = panelOpen ? 'block' : 'none';
+        if (panelOpen) {
+            panel.style.left = Math.max(r.left + 5, r.right - panel.offsetWidth - 10) + 'px';
+            panel.style.top = (r.top + 46) + 'px';
+            panel.style.maxHeight = Math.max(80, r.height - 52) + 'px';
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init, { once: true });
+    } else {
+        init();
+    }
+})();
